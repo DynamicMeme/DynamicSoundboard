@@ -142,9 +142,14 @@ python3 Bot.py
 - `/listsounds` — list all sounds
 - `/soundboard` — post a paginated soundboard anywhere
 
-### Entry sounds
+### Entry & leave sounds
 - `/entrysound sound_name:<name|off>` — set/remove your **own** entry sound
 - `/setentrysound member:<user> sound_name:<name|off>` — **admin** set/remove someone else's entry sound
+- `/leavesound sound_name:<name|off>` — set/remove your **own** leave sound
+- `/setleavesound member:<user> sound_name:<name|off>` — **admin** set/remove someone else's leave sound
+- `/entryleavecooldown seconds:<n>` — **admin**: how often (in seconds) a user's entry/leave
+  sound is allowed to replay, per server. Defaults to 1 hour; `0` disables the cooldown so it
+  plays every single join/leave. Leave `seconds` empty to just view the current setting.
 
 ### Persistent board
 - `/setsoundboardchannel channel:<text channel>`  

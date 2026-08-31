@@ -55,6 +55,7 @@ SOUND_COOLDOWNS_FILE = Path("sound_cooldowns.json")  # sound name -> seconds
 USER_PLAY_COOLDOWN_FILE = Path("user_play_cooldowns.json")  # guild_id -> seconds (per-user spam guard)
 IDLE_TIMEOUT_FILE = Path("idle_timeouts.json")       # guild_id -> minutes (0 disables)
 MAX_DURATION_FILE = Path("max_sound_duration.json")  # guild_id -> seconds (0 disables the cap)
+ENTRY_LEAVE_COOLDOWN_FILE = Path("entry_leave_cooldowns.json")  # guild_id -> seconds (0 disables)
 ACHIEVEMENTS_FILE = Path("achievements.json")        # user_id -> [unlocked codes]
 TRASH_META_FILE = Path("trash_meta.json")            # sound name -> {filename, deleted_at, ...}
 
@@ -509,6 +510,21 @@ def save_max_durations(d: dict[str, float]) -> None:
     save_json_dict(MAX_DURATION_FILE, d)
 
 
+def load_entry_leave_cooldowns() -> dict[str, float]:
+    raw = load_json_dict(ENTRY_LEAVE_COOLDOWN_FILE)
+    out: dict[str, float] = {}
+    for k, v in raw.items():
+        try:
+            out[str(k)] = max(0.0, float(v))
+        except (TypeError, ValueError):
+            continue
+    return out
+
+
+def save_entry_leave_cooldowns(d: dict[str, float]) -> None:
+    save_json_dict(ENTRY_LEAVE_COOLDOWN_FILE, d)
+
+
 def load_achievements() -> dict[str, list[str]]:
     raw = load_json_dict(ACHIEVEMENTS_FILE)
     out: dict[str, list[str]] = {}
@@ -545,6 +561,7 @@ sound_cooldowns: dict[str, float] = load_sound_cooldowns()
 user_play_cooldowns: dict[str, float] = load_user_play_cooldowns()
 idle_timeouts: dict[str, float] = load_idle_timeouts()
 max_durations: dict[str, float] = load_max_durations()  # guild_id -> max sound length (seconds)
+entry_leave_cooldowns: dict[str, float] = load_entry_leave_cooldowns()  # guild_id -> replay cooldown (seconds)
 achievements_unlocked: dict[str, list[str]] = load_achievements()
 trash_meta: dict[str, dict] = load_trash_meta()
 TRASH_DIR.mkdir(parents=True, exist_ok=True)
@@ -603,10 +620,17 @@ pending_addsounds: dict[int, dict] = {}
 
 # Prevent join/leave spam: per-user per-guild cooldown (seconds).
 # Same value applies to entry sounds and leave sounds independently.
-VOICE_EVENT_COOLDOWN_SECONDS = 60 * 60  # 1 hour
+# Configurable per guild with /entryleavecooldown; falls back to this default.
+DEFAULT_VOICE_EVENT_COOLDOWN_SECONDS = 60 * 60  # 1 hour
 
 # key: "{kind}:{guild_id}:{user_id}" -> last_played_epoch_seconds
 _voice_event_last_played: dict[str, float] = {}
+
+
+def voice_event_cooldown_seconds(guild_id: int) -> float:
+    """The configured entry/leave-sound replay cooldown for a guild. 0 = disabled."""
+    raw = entry_leave_cooldowns.get(str(guild_id))
+    return DEFAULT_VOICE_EVENT_COOLDOWN_SECONDS if raw is None else raw
 
 
 def voice_event_on_cooldown(kind: str, guild_id: int, user_id: int) -> bool:
@@ -614,18 +638,22 @@ def voice_event_on_cooldown(kind: str, guild_id: int, user_id: int) -> bool:
 
     `kind` should be either "entry" or "leave" so the two don't interfere.
     Returns True (skip) without recording if on cooldown; records timestamp
-    and returns False (allow) otherwise.
+    and returns False (allow) otherwise. A cooldown of 0 always allows.
     """
+    cooldown = voice_event_cooldown_seconds(guild_id)
+    if cooldown <= 0:
+        return False
+
     key = f"{kind}:{guild_id}:{user_id}"
     now = time.time()
     last = float(_voice_event_last_played.get(key, 0.0))
-    if now - last < VOICE_EVENT_COOLDOWN_SECONDS:
+    if now - last < cooldown:
         return True
     _voice_event_last_played[key] = now
 
     # Light pruning so the dict doesn't grow forever
     if len(_voice_event_last_played) > 5000:
-        cutoff = now - (VOICE_EVENT_COOLDOWN_SECONDS * 2)
+        cutoff = now - (cooldown * 2)
         for k, v in list(_voice_event_last_played.items()):
             if v < cutoff:
                 _voice_event_last_played.pop(k, None)
@@ -2997,6 +3025,46 @@ async def setleavesound(interaction: discord.Interaction, member: discord.Member
 
 
 @bot.tree.command(
+    name="entryleavecooldown",
+    description="Show or set how often a user's entry/leave sound can replay. 0 disables the cooldown."
+)
+@app_commands.describe(
+    seconds="Minimum seconds between plays of the same user's entry/leave sound. Leave empty to view. 0 disables it."
+)
+async def entryleavecooldown(interaction: discord.Interaction, seconds: Optional[float] = None):
+    guild = interaction.guild
+    if guild is None:
+        await interaction.response.send_message("This command only works in servers.", ephemeral=True)
+        return
+
+    if seconds is None:
+        cur = voice_event_cooldown_seconds(guild.id)
+        msg = (
+            "Entry/leave sounds can replay every time (cooldown disabled)."
+            if cur <= 0
+            else f"A user's entry/leave sound can replay at most once every **{cur:.0f}s**."
+        )
+        await interaction.response.send_message(msg, ephemeral=True)
+        return
+
+    if not interaction.user.guild_permissions.manage_guild:
+        await interaction.response.send_message(
+            "You need the **Manage Server** permission to change this.", ephemeral=True
+        )
+        return
+
+    s = max(0.0, float(seconds))
+    entry_leave_cooldowns[str(guild.id)] = s
+    save_entry_leave_cooldowns(entry_leave_cooldowns)
+    msg = (
+        "✅ Entry/leave sound cooldown disabled — they'll play every time now."
+        if s == 0
+        else f"✅ Entry/leave sounds can now replay at most once every **{s:.0f}s** per user."
+    )
+    await interaction.response.send_message(msg, ephemeral=True)
+
+
+@bot.tree.command(
     name="removesound",
     description="Delete a sound (removes from library + deletes the file)."
 )
@@ -4498,6 +4566,7 @@ COMMAND_CATEGORIES: dict[str, str] = {
     "setentrysound": "🚪 Entry & Leave Sounds",
     "leavesound": "🚪 Entry & Leave Sounds",
     "setleavesound": "🚪 Entry & Leave Sounds",
+    "entryleavecooldown": "🚪 Entry & Leave Sounds",
 
     "favorite": "⭐ Favorites",
     "unfavorite": "⭐ Favorites",
