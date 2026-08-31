@@ -1,0 +1,47 @@
+# Secrets
+.env
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+venv/
+
+# Runtime data & generated state (created automatically on first run)
+sounds/
+sounds.json
+sounds_meta.json
+sound_categories.json
+sound_volumes.json
+sound_cooldowns.json
+user_play_cooldowns.json
+sound_stats.json
+user_sound_stats.json
+categories.json
+entry_sounds.json
+leave_sounds.json
+favorites.json
+aliases.json
+idle_timeouts.json
+achievements.json
+trash_meta.json
+soundboard_channels.json
+soundboard_messages.json
+soundboard_index_messages.json
+soundboard_options.json
+backup_channels.json
+volumes.json
+
+# Append-only logs
+audit.jsonl
+play_history.jsonl
+
+# Superseded local backup, not part of the published source
+Bot_old.py
+
+# Editors / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
