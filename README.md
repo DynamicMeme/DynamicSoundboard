@@ -129,10 +129,16 @@ python3 Bot.py
 ## Commands
 
 ### General
-- `/help` — list every command, grouped by category
+- `/help` — list every command, grouped by category (the full, current list — this
+  README only calls out the highlights)
+- `/botinfo` — sound/category/play counts and uptime
 - `/join` — bot joins your voice channel
 - `/leave` — bot leaves voice
-- `/addsound name:<name> file:<attachment>` — add a new sound
+- `/nowplaying` — see what's currently mixing in voice
+- `/addsound name:<name> file:<attachment>` — add a new sound (rejects files longer
+  than the server's `/maxduration` limit, and warns if the audio matches an existing
+  sound)
+- `/maxduration seconds:<n>` — **admin**: cap how long new sounds may be (0 = no cap)
 - `/listsounds` — list all sounds
 - `/soundboard` — post a paginated soundboard anywhere
 

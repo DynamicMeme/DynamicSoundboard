@@ -24,6 +24,7 @@ leave_sounds.json
 favorites.json
 aliases.json
 idle_timeouts.json
+max_sound_duration.json
 achievements.json
 trash_meta.json
 soundboard_channels.json

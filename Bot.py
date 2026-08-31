@@ -8,6 +8,7 @@ import asyncio
 import audioop  # NOTE: deprecated in Python 3.11, removed in 3.13. If you upgrade
                 # past 3.12, install the `audioop-lts` package from PyPI to keep
                 # the same import path working.
+import hashlib
 import io
 import logging
 import re
@@ -53,6 +54,7 @@ ALIASES_FILE = Path("aliases.json")                  # alias name -> canonical s
 SOUND_COOLDOWNS_FILE = Path("sound_cooldowns.json")  # sound name -> seconds
 USER_PLAY_COOLDOWN_FILE = Path("user_play_cooldowns.json")  # guild_id -> seconds (per-user spam guard)
 IDLE_TIMEOUT_FILE = Path("idle_timeouts.json")       # guild_id -> minutes (0 disables)
+MAX_DURATION_FILE = Path("max_sound_duration.json")  # guild_id -> seconds (0 disables the cap)
 ACHIEVEMENTS_FILE = Path("achievements.json")        # user_id -> [unlocked codes]
 TRASH_META_FILE = Path("trash_meta.json")            # sound name -> {filename, deleted_at, ...}
 
@@ -492,6 +494,21 @@ def save_idle_timeouts(d: dict[str, float]) -> None:
     save_json_dict(IDLE_TIMEOUT_FILE, d)
 
 
+def load_max_durations() -> dict[str, float]:
+    raw = load_json_dict(MAX_DURATION_FILE)
+    out: dict[str, float] = {}
+    for k, v in raw.items():
+        try:
+            out[str(k)] = max(0.0, float(v))
+        except (TypeError, ValueError):
+            continue
+    return out
+
+
+def save_max_durations(d: dict[str, float]) -> None:
+    save_json_dict(MAX_DURATION_FILE, d)
+
+
 def load_achievements() -> dict[str, list[str]]:
     raw = load_json_dict(ACHIEVEMENTS_FILE)
     out: dict[str, list[str]] = {}
@@ -527,6 +544,7 @@ aliases: dict[str, str] = load_aliases()
 sound_cooldowns: dict[str, float] = load_sound_cooldowns()
 user_play_cooldowns: dict[str, float] = load_user_play_cooldowns()
 idle_timeouts: dict[str, float] = load_idle_timeouts()
+max_durations: dict[str, float] = load_max_durations()  # guild_id -> max sound length (seconds)
 achievements_unlocked: dict[str, list[str]] = load_achievements()
 trash_meta: dict[str, dict] = load_trash_meta()
 TRASH_DIR.mkdir(parents=True, exist_ok=True)
@@ -573,6 +591,7 @@ bot = commands.Bot(command_prefix="!", intents=intents)
 
 synced = False
 backup_task_started = False
+BOT_START_TIME = time.time()
 
 # Pending /addsound interactions waiting for category selection
 pending_addsounds: dict[int, dict] = {}
@@ -970,6 +989,54 @@ def normalize_with_ffmpeg(input_path: Path, output_path: Path) -> bool:
         return proc.returncode == 0 and output_path.exists() and output_path.stat().st_size > 0
     except Exception:
         return False
+
+
+DEFAULT_MAX_SOUND_SECONDS = 30.0
+
+
+def get_audio_duration_seconds(path: Path) -> float | None:
+    """Probe an audio file's length with ffprobe. None if it can't be determined."""
+    cmd = [
+        "ffprobe", "-v", "error",
+        "-show_entries", "format=duration",
+        "-of", "default=noprint_wrapped=1:nokey=1",
+        str(path),
+    ]
+    try:
+        proc = subprocess.run(
+            cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=False, text=True
+        )
+        if proc.returncode != 0:
+            return None
+        return float(proc.stdout.strip())
+    except Exception:
+        return None
+
+
+def max_duration_for_guild(guild_id: int | None) -> float:
+    """Seconds a sound may run before /addsound or /replacefile reject it. 0 = unlimited."""
+    if guild_id is None:
+        return DEFAULT_MAX_SOUND_SECONDS
+    raw = max_durations.get(str(guild_id))
+    return DEFAULT_MAX_SOUND_SECONDS if raw is None else raw
+
+
+def sha256_of_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def find_duplicate_sound_by_hash(digest: str, exclude_name: str | None = None) -> str | None:
+    """Return the name of an existing sound with the same audio hash, if any."""
+    for name, meta in sounds_meta.items():
+        if name == exclude_name or not isinstance(meta, dict):
+            continue
+        if meta.get("sha256") == digest:
+            return name
+    return None
 
 
 # =========================
@@ -1591,6 +1658,13 @@ async def finalize_pending_addsound(interaction: discord.Interaction, token: int
     gid = str(interaction.guild.id) if interaction.guild else None
     record_sound_added(safe_name, user_id=str(interaction.user.id), user_name=str(user_name), guild_id=gid)
 
+    file_hash = pending.get("sha256")
+    duplicate_of = None
+    if isinstance(file_hash, str) and file_hash:
+        duplicate_of = find_duplicate_sound_by_hash(file_hash, exclude_name=safe_name)
+        sounds_meta.setdefault(safe_name, {})["sha256"] = file_hash
+        save_sounds_meta(sounds_meta)
+
     sound_volumes.setdefault(safe_name, 1.0)
     save_sound_volumes(sound_volumes)
 
@@ -1605,6 +1679,8 @@ async def finalize_pending_addsound(interaction: discord.Interaction, token: int
 
     granted = check_add_achievements(str(interaction.user.id))
     msg = f"✅ Added new sound: **{safe_name}** in category `{cat}`."
+    if duplicate_of:
+        msg += f"\n⚠️ Heads up: this sounds identical to `{duplicate_of}`, already in the library."
     if granted:
         nice = ", ".join(ACHIEVEMENTS.get(c, c) for c in granted)
         msg += f"\n🏅 Unlocked: *{nice}*"
@@ -2472,7 +2548,6 @@ async def addsound(
         pending_dir.mkdir(parents=True, exist_ok=True)
 
         normalized_filename = f"{safe_name}.wav"
-        tmp_final = pending_dir / f"{interaction.id}_{normalized_filename}"
 
         with tempfile.TemporaryDirectory() as tmpdir:
             tmp = Path(tmpdir)
@@ -2483,13 +2558,27 @@ async def addsound(
             normalized_ok = await asyncio.to_thread(normalize_with_ffmpeg, raw_path, normalized_path)
 
             if normalized_ok and normalized_path.exists():
-                tmp_final.write_bytes(normalized_path.read_bytes())
+                final_source = normalized_path
                 final_filename = normalized_filename
             else:
-                fallback_filename = f"{safe_name}{ext}"
-                tmp_final = pending_dir / f"{interaction.id}_{fallback_filename}"
-                tmp_final.write_bytes(raw_path.read_bytes())
-                final_filename = fallback_filename
+                final_source = raw_path
+                final_filename = f"{safe_name}{ext}"
+
+            duration = await asyncio.to_thread(get_audio_duration_seconds, final_source)
+            cap = max_duration_for_guild(interaction.guild.id if interaction.guild else None)
+            if duration is not None and cap > 0 and duration > cap:
+                await interaction.followup.send(
+                    f"That sound is **{duration:.1f}s** long, over this server's "
+                    f"**{cap:.0f}s** limit for new sounds. Trim it, or ask an admin to "
+                    "raise the limit with `/maxduration`.",
+                    ephemeral=True,
+                )
+                return
+
+            file_hash = await asyncio.to_thread(sha256_of_file, final_source)
+
+            tmp_final = pending_dir / f"{interaction.id}_{final_filename}"
+            tmp_final.write_bytes(final_source.read_bytes())
 
     except Exception as e:
         await interaction.followup.send(f"Failed to save/normalize file: {e}", ephemeral=True)
@@ -2506,14 +2595,19 @@ async def addsound(
         "sound_name": safe_name,
         "tmp_path": str(tmp_final),
         "final_filename": final_filename,
+        "sha256": file_hash,
     }
 
+    prompt = "Pick a category for this sound (or create a new one):"
+    duplicate_of = find_duplicate_sound_by_hash(file_hash)
+    if duplicate_of:
+        prompt = (
+            f"⚠️ This sounds identical to the existing `{duplicate_of}`. "
+            "You can still add it, or use `/addalias` instead.\n" + prompt
+        )
+
     view = AddSoundCategoryView(token=token, owner_id=interaction.user.id, categories=categories)
-    await interaction.followup.send(
-        "Pick a category for this sound (or create a new one):",
-        view=view,
-        ephemeral=True
-    )
+    await interaction.followup.send(prompt, view=view, ephemeral=True)
 
 
 
@@ -3647,11 +3741,25 @@ async def replacefile(interaction: discord.Interaction, name: str, file: discord
             old_filename = sounds[sound_name]
 
             if normalized_ok and normalized_path.exists():
+                final_source = normalized_path
                 new_filename = f"{sound_name}.wav"
-                (SOUNDS_DIR / new_filename).write_bytes(normalized_path.read_bytes())
             else:
+                final_source = raw_path
                 new_filename = f"{sound_name}{ext}"
-                (SOUNDS_DIR / new_filename).write_bytes(raw_path.read_bytes())
+
+            duration = await asyncio.to_thread(get_audio_duration_seconds, final_source)
+            cap = max_duration_for_guild(guild.id)
+            if duration is not None and cap > 0 and duration > cap:
+                await interaction.followup.send(
+                    f"That sound is **{duration:.1f}s** long, over this server's "
+                    f"**{cap:.0f}s** limit. Trim it, or ask an admin to raise the limit "
+                    "with `/maxduration`.",
+                    ephemeral=True,
+                )
+                return
+
+            file_hash = await asyncio.to_thread(sha256_of_file, final_source)
+            (SOUNDS_DIR / new_filename).write_bytes(final_source.read_bytes())
     except Exception as e:
         await interaction.followup.send(f"Failed to save/normalize file: {e}", ephemeral=True)
         return
@@ -3665,6 +3773,9 @@ async def replacefile(interaction: discord.Interaction, name: str, file: discord
 
     sounds[sound_name] = new_filename
     save_sounds(sounds)
+
+    sounds_meta.setdefault(sound_name, {})["sha256"] = file_hash
+    save_sounds_meta(sounds_meta)
 
     record_audit(
         "replace_file",
@@ -4042,6 +4153,29 @@ async def stopone(interaction: discord.Interaction, name: str):
         )
 
 
+@bot.tree.command(name="nowplaying", description="Show sounds currently playing in this server's voice channel.")
+async def nowplaying(interaction: discord.Interaction):
+    guild = interaction.guild
+    if guild is None:
+        await interaction.response.send_message("This command only works in servers.", ephemeral=True)
+        return
+    vc = guild.voice_client
+    if not vc:
+        await interaction.response.send_message("I'm not in a voice channel.", ephemeral=True)
+        return
+    mixer = getattr(vc, "mixer", None)
+    names = mixer.active_names() if isinstance(mixer, AudioMixer) else []
+    if not names:
+        await interaction.response.send_message("Nothing is playing right now.", ephemeral=True)
+        return
+
+    counts: dict[str, int] = {}
+    for n in names:
+        counts[n] = counts.get(n, 0) + 1
+    lines = [f"`{n}`" + (f" ×{c}" if c > 1 else "") for n, c in sorted(counts.items())]
+    await interaction.response.send_message("🔊 Now playing:\n" + "\n".join(lines), ephemeral=True)
+
+
 # =========================
 # Favorites
 # =========================
@@ -4338,6 +4472,7 @@ COMMAND_CATEGORIES: dict[str, str] = {
     "leave": "🔊 Voice & Playback",
     "stop": "🔊 Voice & Playback",
     "stopone": "🔊 Voice & Playback",
+    "nowplaying": "🔊 Voice & Playback",
     "random": "🔊 Voice & Playback",
     "soundboard": "🔊 Voice & Playback",
 
@@ -4376,6 +4511,7 @@ COMMAND_CATEGORIES: dict[str, str] = {
     "soundcooldown": "🎚️ Volume & Cooldowns",
     "usercooldown": "🎚️ Volume & Cooldowns",
     "idletimeout": "🎚️ Volume & Cooldowns",
+    "maxduration": "🎚️ Volume & Cooldowns",
 
     "topsounds": "📊 Analytics",
     "mytopsounds": "📊 Analytics",
@@ -4392,6 +4528,9 @@ COMMAND_CATEGORIES: dict[str, str] = {
 
     "exportsounds": "📦 Sharing",
     "importsounds": "📦 Sharing",
+
+    "help": "ℹ️ Info",
+    "botinfo": "ℹ️ Info",
 }
 
 HELP_CATEGORY_ORDER = [
@@ -4406,6 +4545,7 @@ HELP_CATEGORY_ORDER = [
     "📊 Analytics",
     "⚙️ Server Setup",
     "📦 Sharing",
+    "ℹ️ Info",
 ]
 
 
@@ -4434,6 +4574,27 @@ async def help_cmd(interaction: discord.Interaction):
         embed.add_field(name=cat, value=value, inline=False)
 
     await interaction.response.send_message(embed=embed, ephemeral=True)
+
+
+@bot.tree.command(name="botinfo", description="Show overall bot and sound library stats.")
+async def botinfo(interaction: discord.Interaction):
+    uptime_s = max(0.0, time.time() - BOT_START_TIME)
+    days, rem = divmod(int(uptime_s), 86400)
+    hours, rem = divmod(rem, 3600)
+    minutes, _ = divmod(rem, 60)
+    uptime_str = f"{days}d {hours}h {minutes}m" if days else f"{hours}h {minutes}m"
+
+    total_plays = sum(sound_stats.values())
+    known_cats = set(categories_list) | {c for c in sound_categories.values() if isinstance(c, str) and c}
+
+    embed = discord.Embed(title="🎛️ Soundboard Info", color=discord.Color.blurple())
+    embed.add_field(name="Sounds", value=str(len(sounds)), inline=True)
+    embed.add_field(name="Categories", value=str(len(known_cats)), inline=True)
+    embed.add_field(name="Aliases", value=str(len(aliases)), inline=True)
+    embed.add_field(name="Total plays", value=str(total_plays), inline=True)
+    embed.add_field(name="Servers", value=str(len(bot.guilds)), inline=True)
+    embed.add_field(name="Uptime", value=uptime_str, inline=True)
+    await interaction.response.send_message(embed=embed, ephemeral=False)
 
 
 # =========================
@@ -4505,6 +4666,44 @@ async def idletimeout(interaction: discord.Interaction, minutes: float):
         idle_timeouts[str(guild.id)] = m
     save_idle_timeouts(idle_timeouts)
     msg = "✅ Idle disconnect disabled." if m == 0 else f"✅ Idle disconnect set to **{m:.1f}** min."
+    await interaction.response.send_message(msg, ephemeral=True)
+
+
+@bot.tree.command(
+    name="maxduration",
+    description="Show or set the max length (seconds) allowed for new sounds. 0 disables the cap."
+)
+@app_commands.describe(seconds="New max length in seconds. Leave empty to view. 0 disables the cap.")
+async def maxduration(interaction: discord.Interaction, seconds: Optional[float] = None):
+    guild = interaction.guild
+    if guild is None:
+        await interaction.response.send_message("This command only works in servers.", ephemeral=True)
+        return
+
+    if seconds is None:
+        cap = max_duration_for_guild(guild.id)
+        msg = (
+            "No length limit on new sounds."
+            if cap <= 0
+            else f"New sounds must be **{cap:.0f}s** or shorter."
+        )
+        await interaction.response.send_message(msg, ephemeral=True)
+        return
+
+    if not interaction.user.guild_permissions.manage_guild:
+        await interaction.response.send_message(
+            "You need **Manage Server** to change this.", ephemeral=True
+        )
+        return
+
+    s = max(0.0, float(seconds))
+    if s == 0:
+        max_durations[str(guild.id)] = 0.0
+        msg = "✅ Sound length limit disabled — sounds of any length are allowed."
+    else:
+        max_durations[str(guild.id)] = s
+        msg = f"✅ New sounds must now be **{s:.0f}s** or shorter."
+    save_max_durations(max_durations)
     await interaction.response.send_message(msg, ephemeral=True)
 
 
