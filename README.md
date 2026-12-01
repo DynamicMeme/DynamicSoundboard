@@ -17,6 +17,7 @@ It supports:
 ## Files & Folders
 
 - `Bot.py` — main bot file
+- `music.py` — the `/music` commands (see Music)
 - `sounds/` — uploaded sound files
 - `sounds.json` — sound name -> filename mapping
 - `entry_sounds.json` — user_id -> sound name
@@ -24,10 +25,6 @@ It supports:
 - `soundboard_messages.json` — guild_id -> list of message IDs for persistent pages
 - `.env` — your real token (not included here)
 - `.env.example` — template for safe sharing
-
-All other JSON/JSONL files (`sounds.json`, `sound_stats.json`, `play_history.jsonl`,
-etc.) are created automatically on first run to hold per-deployment state — they're
-gitignored on purpose since they're runtime data, not source.
 
 ---
 
@@ -129,32 +126,63 @@ python3 Bot.py
 ## Commands
 
 ### General
-- `/help` — list every command, grouped by category (the full, current list — this
-  README only calls out the highlights)
-- `/botinfo` — sound/category/play counts and uptime
 - `/join` — bot joins your voice channel
 - `/leave` — bot leaves voice
-- `/nowplaying` — see what's currently mixing in voice
-- `/addsound name:<name> file:<attachment>` — add a new sound (rejects files longer
-  than the server's `/maxduration` limit, and warns if the audio matches an existing
-  sound)
-- `/maxduration seconds:<n>` — **admin**: cap how long new sounds may be (0 = no cap)
+- `/addsound name:<name> file:<attachment>` — add a new sound
 - `/listsounds` — list all sounds
 - `/soundboard` — post a paginated soundboard anywhere
 
-### Entry & leave sounds
+### Entry sounds
 - `/entrysound sound_name:<name|off>` — set/remove your **own** entry sound
 - `/setentrysound member:<user> sound_name:<name|off>` — **admin** set/remove someone else's entry sound
-- `/leavesound sound_name:<name|off>` — set/remove your **own** leave sound
-- `/setleavesound member:<user> sound_name:<name|off>` — **admin** set/remove someone else's leave sound
-- `/entryleavecooldown seconds:<n>` — **admin**: how often (in seconds) a user's entry/leave
-  sound is allowed to replay, per server. Defaults to 1 hour; `0` disables the cooldown so it
-  plays every single join/leave. Leave `seconds` empty to just view the current setting.
 
 ### Persistent board
 - `/setsoundboardchannel channel:<text channel>`  
   Sets the persistent soundboard channel and posts **all pages** there.
   The bot will delete old persistent pages and repost updated ones when new sounds are added.
+
+---
+
+## Music
+
+`/music` plays songs in your voice channel, with a queue — from **YouTube** (links, search, playlists), **Spotify** links (each song is found and played from YouTube), and **SoundCloud**, Bandcamp and the other sites [yt-dlp](https://github.com/yt-dlp/yt-dlp) knows. Music plays through the same mix as the soundboard, so sounds still play on top (both at the same level while they overlap). The code is in `music.py`.
+
+| Command | |
+|---|---|
+| `/music play query:<link or words> [next:true]` | Add a song or playlist (words search YouTube). `next` puts it at the front. |
+| `/music search query:<words>` | Pick from YouTube's top 5. |
+| `/music skip` | Skip — whoever asked for the song, or anyone with **Manage Server**, at once; anyone else votes (half the channel). |
+| `/music skipto position:<n>` | Jump ahead in the queue (Manage Server, or if you're the only one listening). |
+| `/music pause` · `/music resume` | |
+| `/music stop` | Stop and clear the queue (Manage Server, or if you're the only one listening). |
+| `/music queue` · `/music nowplaying` | What's next; what's on, and how far along. |
+| `/music shuffle` · `/music loop mode:<off/song/queue>` | |
+| `/music remove position:<n>` · `/music move position:<n> to:<n>` · `/music clear` | Remove your own songs (anyone's with Manage Server). |
+| `/music seek at:<1:30>` · `/music volume percent:<0–200>` | Music's own volume; `/volume` is still the bot's overall. |
+
+Each song gets a **Now playing** message, with Pause, Skip, Stop, Loop and Queue buttons that follow the same rules. Commands only work from the voice channel the bot's playing in (unless nobody's listening there). When everyone leaves, the music pauses; `/music resume` brings the bot to your channel and carries on. `/stop` stops sounds only; `/leave` stops everything. Music keeps the idle timeout from disconnecting the bot.
+
+**Needs:** `yt-dlp[default,deno]` (in `requirements.txt` — Deno is the JavaScript runtime YouTube now requires) and ffmpeg (already in the image). After updating, rebuild the bot's image so they're installed.
+
+**Spotify** single songs work as they are. Albums and playlists need a free Spotify app: [developer.spotify.com/dashboard](https://developer.spotify.com/dashboard) → **Create app** (any name; redirect URI `http://127.0.0.1:8888/callback` — unused; tick **Web API**) → **Settings** → copy the **Client ID** and **Client secret** into `.env` as `SPOTIFY_CLIENT_ID` / `SPOTIFY_CLIENT_SECRET`, and restart. (Spotify no longer lets apps read playlists Spotify made itself — copy those songs into a playlist of your own.)
+
+**Age-restricted YouTube videos** need a sign-in: put a `cookies.txt` from a signed-in, age-verified YouTube account (exported in a private window, then closed without signing out — see the watch party's README) in the bot's folder and add `YT_COOKIES_FILE=/app/yt-cookies.txt` to `.env`.
+
+---
+
+## LAN party site (optional)
+
+Every sound button can also play on the LAN party site's TV. Add these to `.env` (the site's admin page shows both: Event settings → At the party → Discord soundboard), then restart the bot:
+
+```env
+LANPARTY_URL=http://10.0.0.107:8088
+LANPARTY_SOUNDBOARD_KEY=the key from the admin page
+```
+
+- Someone in a voice channel: the sound plays there as usual, and on the TV too.
+- Someone **not** in a voice channel: it plays on the TV only, with the same cooldowns. If the site can't play it (off, quiet hours, can't reach it), they get the usual "Join a voice channel first."
+- The site asks for each sound file the first time it's wanted, and the bot sends it.
+- Without those two settings, nothing changes.
 
 ---
 

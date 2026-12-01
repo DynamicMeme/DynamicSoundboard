@@ -47,3 +47,9 @@ Bot_old.py
 .idea/
 .DS_Store
 Thumbs.db
+
+# Local copies of Bot.py from before big changes
+Bot.py.before-*
+
+# Claude Code session settings
+.claude/

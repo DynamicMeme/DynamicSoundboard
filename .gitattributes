@@ -1,0 +1,5 @@
+# Store text files with Unix line endings in git, whatever the editor saved them with
+* text=auto
+*.mp3 binary
+*.ogg binary
+*.wav binary

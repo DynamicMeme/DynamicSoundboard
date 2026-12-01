@@ -1,3 +1,10 @@
-discord.py>=2.3.0
+# [voice]: PyNaCl, and davey, which Discord's encrypted voice needs (discord.py 2.7 won't join voice without it).
+discord.py[voice]>=2.3.0
+# davey 0.2 changed how encryption keys are switched on, and discord.py 2.7.1 doesn't do it the new way yet: the
+# bot's audio goes out encrypted with a key nobody has, and everyone hears silence. Lift this once discord.py has
+# caught up (its release notes will mention davey 0.2).
+davey>=0.1.0,<0.2
 python-dotenv>=1.0.0
 PyNaCl>=1.5.0
+# Music (/music): yt-dlp finds the songs; [deno] brings the JavaScript runtime YouTube needs.
+yt-dlp[default,deno]

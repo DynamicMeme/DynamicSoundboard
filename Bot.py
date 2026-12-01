@@ -8,7 +8,6 @@ import asyncio
 import audioop  # NOTE: deprecated in Python 3.11, removed in 3.13. If you upgrade
                 # past 3.12, install the `audioop-lts` package from PyPI to keep
                 # the same import path working.
-import hashlib
 import io
 import logging
 import re
@@ -20,6 +19,9 @@ import time
 from pathlib import Path
 from datetime import datetime, timezone
 from typing import Optional
+from urllib.parse import quote
+
+import aiohttp  # comes with discord.py
 
 import discord
 from discord.ext import commands, tasks
@@ -54,8 +56,6 @@ ALIASES_FILE = Path("aliases.json")                  # alias name -> canonical s
 SOUND_COOLDOWNS_FILE = Path("sound_cooldowns.json")  # sound name -> seconds
 USER_PLAY_COOLDOWN_FILE = Path("user_play_cooldowns.json")  # guild_id -> seconds (per-user spam guard)
 IDLE_TIMEOUT_FILE = Path("idle_timeouts.json")       # guild_id -> minutes (0 disables)
-MAX_DURATION_FILE = Path("max_sound_duration.json")  # guild_id -> seconds (0 disables the cap)
-ENTRY_LEAVE_COOLDOWN_FILE = Path("entry_leave_cooldowns.json")  # guild_id -> seconds (0 disables)
 ACHIEVEMENTS_FILE = Path("achievements.json")        # user_id -> [unlocked codes]
 TRASH_META_FILE = Path("trash_meta.json")            # sound name -> {filename, deleted_at, ...}
 
@@ -495,36 +495,6 @@ def save_idle_timeouts(d: dict[str, float]) -> None:
     save_json_dict(IDLE_TIMEOUT_FILE, d)
 
 
-def load_max_durations() -> dict[str, float]:
-    raw = load_json_dict(MAX_DURATION_FILE)
-    out: dict[str, float] = {}
-    for k, v in raw.items():
-        try:
-            out[str(k)] = max(0.0, float(v))
-        except (TypeError, ValueError):
-            continue
-    return out
-
-
-def save_max_durations(d: dict[str, float]) -> None:
-    save_json_dict(MAX_DURATION_FILE, d)
-
-
-def load_entry_leave_cooldowns() -> dict[str, float]:
-    raw = load_json_dict(ENTRY_LEAVE_COOLDOWN_FILE)
-    out: dict[str, float] = {}
-    for k, v in raw.items():
-        try:
-            out[str(k)] = max(0.0, float(v))
-        except (TypeError, ValueError):
-            continue
-    return out
-
-
-def save_entry_leave_cooldowns(d: dict[str, float]) -> None:
-    save_json_dict(ENTRY_LEAVE_COOLDOWN_FILE, d)
-
-
 def load_achievements() -> dict[str, list[str]]:
     raw = load_json_dict(ACHIEVEMENTS_FILE)
     out: dict[str, list[str]] = {}
@@ -560,8 +530,6 @@ aliases: dict[str, str] = load_aliases()
 sound_cooldowns: dict[str, float] = load_sound_cooldowns()
 user_play_cooldowns: dict[str, float] = load_user_play_cooldowns()
 idle_timeouts: dict[str, float] = load_idle_timeouts()
-max_durations: dict[str, float] = load_max_durations()  # guild_id -> max sound length (seconds)
-entry_leave_cooldowns: dict[str, float] = load_entry_leave_cooldowns()  # guild_id -> replay cooldown (seconds)
 achievements_unlocked: dict[str, list[str]] = load_achievements()
 trash_meta: dict[str, dict] = load_trash_meta()
 TRASH_DIR.mkdir(parents=True, exist_ok=True)
@@ -608,7 +576,6 @@ bot = commands.Bot(command_prefix="!", intents=intents)
 
 synced = False
 backup_task_started = False
-BOT_START_TIME = time.time()
 
 # Pending /addsound interactions waiting for category selection
 pending_addsounds: dict[int, dict] = {}
@@ -620,17 +587,10 @@ pending_addsounds: dict[int, dict] = {}
 
 # Prevent join/leave spam: per-user per-guild cooldown (seconds).
 # Same value applies to entry sounds and leave sounds independently.
-# Configurable per guild with /entryleavecooldown; falls back to this default.
-DEFAULT_VOICE_EVENT_COOLDOWN_SECONDS = 60 * 60  # 1 hour
+VOICE_EVENT_COOLDOWN_SECONDS = 60 * 60  # 1 hour
 
 # key: "{kind}:{guild_id}:{user_id}" -> last_played_epoch_seconds
 _voice_event_last_played: dict[str, float] = {}
-
-
-def voice_event_cooldown_seconds(guild_id: int) -> float:
-    """The configured entry/leave-sound replay cooldown for a guild. 0 = disabled."""
-    raw = entry_leave_cooldowns.get(str(guild_id))
-    return DEFAULT_VOICE_EVENT_COOLDOWN_SECONDS if raw is None else raw
 
 
 def voice_event_on_cooldown(kind: str, guild_id: int, user_id: int) -> bool:
@@ -638,22 +598,18 @@ def voice_event_on_cooldown(kind: str, guild_id: int, user_id: int) -> bool:
 
     `kind` should be either "entry" or "leave" so the two don't interfere.
     Returns True (skip) without recording if on cooldown; records timestamp
-    and returns False (allow) otherwise. A cooldown of 0 always allows.
+    and returns False (allow) otherwise.
     """
-    cooldown = voice_event_cooldown_seconds(guild_id)
-    if cooldown <= 0:
-        return False
-
     key = f"{kind}:{guild_id}:{user_id}"
     now = time.time()
     last = float(_voice_event_last_played.get(key, 0.0))
-    if now - last < cooldown:
+    if now - last < VOICE_EVENT_COOLDOWN_SECONDS:
         return True
     _voice_event_last_played[key] = now
 
     # Light pruning so the dict doesn't grow forever
     if len(_voice_event_last_played) > 5000:
-        cutoff = now - (cooldown * 2)
+        cutoff = now - (VOICE_EVENT_COOLDOWN_SECONDS * 2)
         for k, v in list(_voice_event_last_played.items()):
             if v < cutoff:
                 _voice_event_last_played.pop(k, None)
@@ -761,34 +717,6 @@ def record_audit(action: str, *, actor_id: str | None = None,
     _append_jsonl(AUDIT_FILE, payload, _audit_lock)
 
 
-PLAY_HISTORY_MAX_BYTES = 10 * 1024 * 1024  # rotate once the log passes ~10 MiB
-PLAY_HISTORY_KEEP_LINES = 20_000            # ...and keep only the most recent N events
-
-
-def _rotate_play_history_if_large() -> None:
-    """Trim play_history.jsonl once it grows past PLAY_HISTORY_MAX_BYTES.
-
-    It's append-only and never pruned otherwise, so on a busy, long-lived
-    bot it would grow forever. Every reader (`/history`, `/topsoundsperiod`)
-    re-parses the whole file, so unbounded growth means unbounded slowdown.
-    """
-    try:
-        if not PLAY_HISTORY_FILE.exists() or PLAY_HISTORY_FILE.stat().st_size <= PLAY_HISTORY_MAX_BYTES:
-            return
-        with _history_lock:
-            if PLAY_HISTORY_FILE.stat().st_size <= PLAY_HISTORY_MAX_BYTES:
-                return
-            with PLAY_HISTORY_FILE.open("r", encoding="utf-8") as f:
-                lines = f.readlines()
-            trimmed = lines[-PLAY_HISTORY_KEEP_LINES:]
-            _atomic_write_text(PLAY_HISTORY_FILE, "".join(trimmed))
-            log.info(
-                "Rotated play_history.jsonl: kept last %d of %d lines", len(trimmed), len(lines)
-            )
-    except Exception as e:
-        log.warning("Play history rotation failed: %s", e)
-
-
 def record_play_event(sound_name: str, *, user_id: str | None = None,
                       guild_id: str | None = None,
                       source: str = "button") -> None:
@@ -801,7 +729,6 @@ def record_play_event(sound_name: str, *, user_id: str | None = None,
         "source": source,
     }
     _append_jsonl(PLAY_HISTORY_FILE, payload, _history_lock)
-    _rotate_play_history_if_large()
 
 
 def read_play_history(limit: int | None = None) -> list[dict]:
@@ -953,36 +880,14 @@ def record_sound_added(
     save_sounds_meta(sounds_meta)
 
 
-_stats_dirty = False
-
-
 def record_sound_play(sound_name: str, user_id: str | None = None):
-    """Update in-memory play stats. Persisted by `stats_flush_task`, not here.
-
-    This runs on every button press, and writing two JSON files to disk
-    (with fsync) synchronously on every play would block the event loop
-    for every guild. Debouncing to a periodic flush keeps counts accurate
-    in memory immediately while bounding disk I/O.
-    """
-    global _stats_dirty
     sound_stats[sound_name] = int(sound_stats.get(sound_name, 0)) + 1
+    save_sound_stats(sound_stats)
 
     if user_id:
         bucket = user_sound_stats.setdefault(user_id, {})
         bucket[sound_name] = int(bucket.get(sound_name, 0)) + 1
-
-    _stats_dirty = True
-
-
-def flush_stats_if_dirty() -> bool:
-    """Persist sound/user stats if they've changed since the last flush."""
-    global _stats_dirty
-    if not _stats_dirty:
-        return False
-    _stats_dirty = False
-    save_sound_stats(sound_stats)
-    save_user_stats(user_sound_stats)
-    return True
+        save_user_stats(user_sound_stats)
 
 
 # =========================
@@ -1017,54 +922,6 @@ def normalize_with_ffmpeg(input_path: Path, output_path: Path) -> bool:
         return proc.returncode == 0 and output_path.exists() and output_path.stat().st_size > 0
     except Exception:
         return False
-
-
-DEFAULT_MAX_SOUND_SECONDS = 30.0
-
-
-def get_audio_duration_seconds(path: Path) -> float | None:
-    """Probe an audio file's length with ffprobe. None if it can't be determined."""
-    cmd = [
-        "ffprobe", "-v", "error",
-        "-show_entries", "format=duration",
-        "-of", "default=noprint_wrapped=1:nokey=1",
-        str(path),
-    ]
-    try:
-        proc = subprocess.run(
-            cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=False, text=True
-        )
-        if proc.returncode != 0:
-            return None
-        return float(proc.stdout.strip())
-    except Exception:
-        return None
-
-
-def max_duration_for_guild(guild_id: int | None) -> float:
-    """Seconds a sound may run before /addsound or /replacefile reject it. 0 = unlimited."""
-    if guild_id is None:
-        return DEFAULT_MAX_SOUND_SECONDS
-    raw = max_durations.get(str(guild_id))
-    return DEFAULT_MAX_SOUND_SECONDS if raw is None else raw
-
-
-def sha256_of_file(path: Path) -> str:
-    h = hashlib.sha256()
-    with path.open("rb") as f:
-        for chunk in iter(lambda: f.read(1024 * 1024), b""):
-            h.update(chunk)
-    return h.hexdigest()
-
-
-def find_duplicate_sound_by_hash(digest: str, exclude_name: str | None = None) -> str | None:
-    """Return the name of an existing sound with the same audio hash, if any."""
-    for name, meta in sounds_meta.items():
-        if name == exclude_name or not isinstance(meta, dict):
-            continue
-        if meta.get("sha256") == digest:
-            return name
-    return None
 
 
 # =========================
@@ -1133,6 +990,9 @@ class AudioMixer(discord.AudioSource):
         self.sources: list[discord.AudioSource] = []
         self.lock = threading.Lock()
         self.volume: float = 1.0  # guild volume
+        # The server's music (music.py), mixed in like one more sound. Kept apart from `sources` so that
+        # pausing it, or /stop clearing the sounds, doesn't end it.
+        self.music = None
 
     def is_opus(self) -> bool:
         return False
@@ -1174,7 +1034,9 @@ class AudioMixer(discord.AudioSource):
         with self.lock:
             srcs = list(self.sources)
 
-        if not srcs:
+        music = self.music
+        music_on = music is not None and music.active()
+        if not srcs and not music_on:
             return b""
 
         buffers: list[bytes] = []
@@ -1204,20 +1066,29 @@ class AudioMixer(discord.AudioSource):
                 except Exception:
                     pass
 
+        if music_on:
+            try:
+                data = music.read_frame()
+            except Exception as e:
+                log.warning("Music read failed: %s", e)
+                data = b""
+            if data:
+                buffers.append(data)
+
         if not buffers:
             return b""
 
         max_len = max(len(b) for b in buffers)
 
-        # Pre-attenuate each buffer by 1/N so the sum can't clip,
-        # matching the original behavior of averaging.
+        # Uncorrelated sounds sum to ~sqrt(N) loudness, so 1/sqrt(N) keeps the mix level
+        # (1/N made many overlapping sounds near-silent). audioop.add saturates on rare peaks.
         count = len(buffers)
         if count == 1:
             mixed = buffers[0]
             if len(mixed) < max_len:
                 mixed = mixed + b"\x00" * (max_len - len(mixed))
         else:
-            inv_count = 1.0 / count
+            inv_count = 1.0 / math.sqrt(count)
             scaled: list[bytes] = []
             for b in buffers:
                 if len(b) < max_len:
@@ -1375,6 +1246,78 @@ async def play_overlapping_sound(
 
 
 # =========================
+# LAN party site (optional)
+# =========================
+# With LANPARTY_URL and LANPARTY_SOUNDBOARD_KEY in .env (the site's admin page has both: Event settings -> At the
+# party -> Discord soundboard), every sound button pressed also plays on the LAN party site's TV. It works for someone
+# who isn't in a voice channel too: then it plays on the TV only, with the same cooldowns. The site asks for each
+# sound file the first time it's wanted, and the bot sends it. Without those two settings nothing changes.
+LANPARTY_URL = (os.getenv("LANPARTY_URL") or "").strip().rstrip("/")
+LANPARTY_KEY = (os.getenv("LANPARTY_SOUNDBOARD_KEY") or "").strip()
+_lanparty_tasks: set[asyncio.Task] = set()  # sends still going (kept so they aren't garbage-collected mid-way)
+
+
+def lanparty_on() -> bool:
+    return bool(LANPARTY_URL and LANPARTY_KEY)
+
+
+async def lanparty_play(sound_name: str, user) -> bool:
+    """Tells the LAN party site a sound button was pressed. True if it's playing there."""
+    if not lanparty_on():
+        return False
+    canonical = resolve_sound_name(sound_name)
+    filename = sounds.get(canonical) if canonical else None
+    if not filename:
+        return False
+    path = SOUNDS_DIR / filename
+    try:
+        size = path.stat().st_size
+    except OSError:
+        return False
+    name = getattr(user, "display_name", None) or getattr(user, "name", None) or str(user)
+    payload = {
+        "sound": canonical, "file": filename, "size": size,
+        "volume": float(sound_volumes.get(canonical, 1.0)),
+        "userId": str(user.id), "userName": str(name)[:40],
+    }
+    headers = {"Authorization": f"Bearer {LANPARTY_KEY}"}
+    try:
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=20)) as http:
+            for attempt in range(2):
+                async with http.post(f"{LANPARTY_URL}/api/soundboard/play", json=payload, headers=headers) as r:
+                    if r.status != 200:
+                        log.warning("LAN party site answered %s for %s", r.status, canonical)
+                        return False
+                    data = await r.json(content_type=None)
+                if data.get("played"):
+                    return True
+                if not data.get("need") or attempt:
+                    return False  # off, quiet hours, or too many at once
+                # The site hasn't got this one yet: send it, then ask again.
+                body = await asyncio.to_thread(path.read_bytes)
+                if len(body) != size:
+                    return False  # changed while being read
+                file_headers = {**headers, "Content-Type": "application/octet-stream",
+                                "X-Sound-File": quote(filename, safe=""), "X-Sound-Size": str(size)}
+                async with http.post(f"{LANPARTY_URL}/api/soundboard/file", data=body, headers=file_headers) as r:
+                    if r.status != 200:
+                        log.warning("LAN party site wouldn't take %s: %s", filename, r.status)
+                        return False
+    except Exception as e:
+        log.warning("Couldn't reach the LAN party site: %s", e)
+    return False
+
+
+def lanparty_play_soon(sound_name: str, user) -> None:
+    """lanparty_play in the background (the sound's already playing in voice; the TV joins in)."""
+    if not lanparty_on():
+        return
+    task = asyncio.create_task(lanparty_play(sound_name, user))
+    _lanparty_tasks.add(task)
+    task.add_done_callback(_lanparty_tasks.discard)
+
+
+# =========================
 # Autocomplete
 # =========================
 
@@ -1429,7 +1372,8 @@ class SoundButton(discord.ui.Button):
                 )
             return
 
-        if not user.voice or not user.voice.channel:
+        in_voice = bool(user.voice and user.voice.channel)
+        if not in_voice and not lanparty_on():
             if not interaction.response.is_done():
                 await interaction.response.send_message(
                     "Join a voice channel first.",
@@ -1446,8 +1390,14 @@ class SoundButton(discord.ui.Button):
                 )
             return
 
+        if not in_voice:
+            await self.play_on_lanparty_site(interaction, guild, user)
+            return
+
         voice_channel = user.voice.channel
         result = await play_overlapping_sound(guild, voice_channel, self.sound_name, user=user)
+        if result == PlayResult.OK:
+            lanparty_play_soon(self.sound_name, user)  # on the LAN party site's TV too
 
         if interaction.response.is_done():
             return
@@ -1478,6 +1428,73 @@ class SoundButton(discord.ui.Button):
             await interaction.response.send_message(
                 f"Failed to play sound `{self.sound_name}`.", ephemeral=True
             )
+
+
+    async def play_on_lanparty_site(self, interaction: discord.Interaction, guild: discord.Guild, user: discord.Member):
+        """Not in a voice channel: the sound plays on the LAN party site's TV only, with the usual cooldowns."""
+        canonical = resolve_sound_name(self.sound_name)
+        if not canonical:
+            await interaction.response.send_message(f"`{self.sound_name}` is no longer in the library.", ephemeral=True)
+            return
+        rem = sound_cooldown_remaining(guild.id, canonical)
+        if rem > 0:
+            await interaction.response.send_message(
+                f"`{self.sound_name}` is on cooldown — try again in **{rem:.1f}s**.", ephemeral=True)
+            return
+        rem = user_play_cooldown_remaining(guild.id, user.id)
+        if rem > 0:
+            await interaction.response.send_message(
+                f"You're playing sounds too fast — try again in **{rem:.1f}s**.", ephemeral=True)
+            return
+        await interaction.response.defer(ephemeral=True)  # the site can take a moment the first time (it fetches the file)
+        if not await lanparty_play(canonical, user):
+            await interaction.followup.send("Join a voice channel first.", ephemeral=True)
+            return
+        mark_sound_played(guild.id, canonical)
+        mark_user_played(guild.id, user.id)
+        try:
+            record_sound_play(canonical, str(user.id))
+            record_play_event(canonical, user_id=str(user.id), guild_id=str(guild.id), source="lanparty")
+            check_play_achievements(str(user.id))
+            check_viral_achievement_for_sound(canonical)
+        except Exception as e:
+            log.debug("Stats after a LAN party play: %s", e)
+
+
+class PlayAllButton(discord.ui.Button):
+    def __init__(self):
+        super().__init__(label="▶▶ Play All Sounds", style=discord.ButtonStyle.danger)
+
+    async def callback(self, interaction: discord.Interaction):
+        user = interaction.user
+        if not isinstance(user, discord.Member):
+            await interaction.response.send_message("Couldn't determine your voice channel.", ephemeral=True)
+            return
+
+        guild = interaction.guild
+        if guild is None:
+            await interaction.response.send_message("This only works in servers.", ephemeral=True)
+            return
+
+        voice_channel = user.voice.channel if user.voice else None
+        if voice_channel is None:
+            await interaction.response.send_message("Join a voice channel first.", ephemeral=True)
+            return
+
+        await interaction.response.defer(ephemeral=True)
+        played = 0
+        for name in sorted(sounds.keys()):
+            result = await play_overlapping_sound(
+                guild, voice_channel, name, user=user,
+                source="play_all", bypass_cooldowns=True,
+            )
+            if result == PlayResult.OK:
+                played += 1
+
+        await interaction.followup.send(
+            f"Playing all {played} sound{'s' if played != 1 else ''} at once!",
+            ephemeral=True,
+        )
 
 
 class SoundboardView(discord.ui.View):
@@ -1686,13 +1703,6 @@ async def finalize_pending_addsound(interaction: discord.Interaction, token: int
     gid = str(interaction.guild.id) if interaction.guild else None
     record_sound_added(safe_name, user_id=str(interaction.user.id), user_name=str(user_name), guild_id=gid)
 
-    file_hash = pending.get("sha256")
-    duplicate_of = None
-    if isinstance(file_hash, str) and file_hash:
-        duplicate_of = find_duplicate_sound_by_hash(file_hash, exclude_name=safe_name)
-        sounds_meta.setdefault(safe_name, {})["sha256"] = file_hash
-        save_sounds_meta(sounds_meta)
-
     sound_volumes.setdefault(safe_name, 1.0)
     save_sound_volumes(sound_volumes)
 
@@ -1707,8 +1717,6 @@ async def finalize_pending_addsound(interaction: discord.Interaction, token: int
 
     granted = check_add_achievements(str(interaction.user.id))
     msg = f"✅ Added new sound: **{safe_name}** in category `{cat}`."
-    if duplicate_of:
-        msg += f"\n⚠️ Heads up: this sounds identical to `{duplicate_of}`, already in the library."
     if granted:
         nice = ", ".join(ACHIEVEMENTS.get(c, c) for c in granted)
         msg += f"\n🏅 Unlocked: *{nice}*"
@@ -1917,6 +1925,11 @@ async def send_persistent_soundboard_for_guild(guild: discord.Guild):
                     await msg.pin(reason="Persistent soundboard category page")
                 except Exception:
                     pass
+
+    play_all_view = discord.ui.View(timeout=None)
+    play_all_view.add_item(PlayAllButton())
+    play_all_msg = await channel.send("🔊 **Everything at once**", view=play_all_view)
+    new_page_ids.append(play_all_msg.id)
 
     soundboard_messages[gid] = new_page_ids
     save_soundboard_messages(soundboard_messages)
@@ -2414,44 +2427,7 @@ async def on_ready():
     if not backup_task_started:
         daily_backup_task.start()
         idle_disconnect_task.start()
-        stats_flush_task.start()
         backup_task_started = True
-
-
-# =========================
-# Global slash-command error handler
-# =========================
-
-@bot.tree.error
-async def on_app_command_error(
-    interaction: discord.Interaction,
-    error: app_commands.AppCommandError,
-):
-    """Catch-all so a bug never leaves the user staring at a bare
-    "This interaction failed" with nothing useful in the logs."""
-    if isinstance(error, app_commands.CommandOnCooldown):
-        msg = f"Slow down — try again in **{error.retry_after:.1f}s**."
-    elif isinstance(error, app_commands.MissingPermissions):
-        msg = "You don't have permission to do that."
-    elif isinstance(error, app_commands.CheckFailure):
-        msg = "That command isn't available to you here."
-    else:
-        original = getattr(error, "original", error)
-        log.exception(
-            "Unhandled error in /%s: %s",
-            getattr(interaction.command, "name", "?"),
-            original,
-            exc_info=original,
-        )
-        msg = "Something went wrong running that command. It's been logged."
-
-    try:
-        if interaction.response.is_done():
-            await interaction.followup.send(msg, ephemeral=True)
-        else:
-            await interaction.response.send_message(msg, ephemeral=True)
-    except Exception:
-        pass
 
 
 # =========================
@@ -2521,12 +2497,18 @@ async def stop(interaction: discord.Interaction):
     if isinstance(mixer, AudioMixer):
         mixer.cleanup()
 
-    try:
-        voice_client.stop()
-    except Exception:
-        pass
+    # With music on, the sounds are already gone from the mix; stopping playback would cut the music too.
+    music_on = isinstance(mixer, AudioMixer) and mixer.music is not None and mixer.music.active()
+    if not music_on:
+        try:
+            voice_client.stop()
+        except Exception:
+            pass
 
-    await interaction.response.send_message("⏹️ Stopped all sounds.", ephemeral=True)
+    await interaction.response.send_message(
+        "⏹️ Stopped all sounds." + (" (The music carries on — `/music stop` for that.)" if music_on else ""),
+        ephemeral=True,
+    )
 
 
 @bot.tree.command(
@@ -2576,6 +2558,7 @@ async def addsound(
         pending_dir.mkdir(parents=True, exist_ok=True)
 
         normalized_filename = f"{safe_name}.wav"
+        tmp_final = pending_dir / f"{interaction.id}_{normalized_filename}"
 
         with tempfile.TemporaryDirectory() as tmpdir:
             tmp = Path(tmpdir)
@@ -2583,30 +2566,16 @@ async def addsound(
             await file.save(raw_path)
 
             normalized_path = tmp / normalized_filename
-            normalized_ok = await asyncio.to_thread(normalize_with_ffmpeg, raw_path, normalized_path)
+            normalized_ok = normalize_with_ffmpeg(raw_path, normalized_path)
 
             if normalized_ok and normalized_path.exists():
-                final_source = normalized_path
+                tmp_final.write_bytes(normalized_path.read_bytes())
                 final_filename = normalized_filename
             else:
-                final_source = raw_path
-                final_filename = f"{safe_name}{ext}"
-
-            duration = await asyncio.to_thread(get_audio_duration_seconds, final_source)
-            cap = max_duration_for_guild(interaction.guild.id if interaction.guild else None)
-            if duration is not None and cap > 0 and duration > cap:
-                await interaction.followup.send(
-                    f"That sound is **{duration:.1f}s** long, over this server's "
-                    f"**{cap:.0f}s** limit for new sounds. Trim it, or ask an admin to "
-                    "raise the limit with `/maxduration`.",
-                    ephemeral=True,
-                )
-                return
-
-            file_hash = await asyncio.to_thread(sha256_of_file, final_source)
-
-            tmp_final = pending_dir / f"{interaction.id}_{final_filename}"
-            tmp_final.write_bytes(final_source.read_bytes())
+                fallback_filename = f"{safe_name}{ext}"
+                tmp_final = pending_dir / f"{interaction.id}_{fallback_filename}"
+                tmp_final.write_bytes(raw_path.read_bytes())
+                final_filename = fallback_filename
 
     except Exception as e:
         await interaction.followup.send(f"Failed to save/normalize file: {e}", ephemeral=True)
@@ -2623,19 +2592,14 @@ async def addsound(
         "sound_name": safe_name,
         "tmp_path": str(tmp_final),
         "final_filename": final_filename,
-        "sha256": file_hash,
     }
 
-    prompt = "Pick a category for this sound (or create a new one):"
-    duplicate_of = find_duplicate_sound_by_hash(file_hash)
-    if duplicate_of:
-        prompt = (
-            f"⚠️ This sounds identical to the existing `{duplicate_of}`. "
-            "You can still add it, or use `/addalias` instead.\n" + prompt
-        )
-
     view = AddSoundCategoryView(token=token, owner_id=interaction.user.id, categories=categories)
-    await interaction.followup.send(prompt, view=view, ephemeral=True)
+    await interaction.followup.send(
+        "Pick a category for this sound (or create a new one):",
+        view=view,
+        ephemeral=True
+    )
 
 
 
@@ -3022,46 +2986,6 @@ async def setleavesound(interaction: discord.Interaction, member: discord.Member
         f"{member.mention}'s leave sound has been set to **{canonical}**.",
         ephemeral=True,
     )
-
-
-@bot.tree.command(
-    name="entryleavecooldown",
-    description="Show or set how often a user's entry/leave sound can replay. 0 disables the cooldown."
-)
-@app_commands.describe(
-    seconds="Minimum seconds between plays of the same user's entry/leave sound. Leave empty to view. 0 disables it."
-)
-async def entryleavecooldown(interaction: discord.Interaction, seconds: Optional[float] = None):
-    guild = interaction.guild
-    if guild is None:
-        await interaction.response.send_message("This command only works in servers.", ephemeral=True)
-        return
-
-    if seconds is None:
-        cur = voice_event_cooldown_seconds(guild.id)
-        msg = (
-            "Entry/leave sounds can replay every time (cooldown disabled)."
-            if cur <= 0
-            else f"A user's entry/leave sound can replay at most once every **{cur:.0f}s**."
-        )
-        await interaction.response.send_message(msg, ephemeral=True)
-        return
-
-    if not interaction.user.guild_permissions.manage_guild:
-        await interaction.response.send_message(
-            "You need the **Manage Server** permission to change this.", ephemeral=True
-        )
-        return
-
-    s = max(0.0, float(seconds))
-    entry_leave_cooldowns[str(guild.id)] = s
-    save_entry_leave_cooldowns(entry_leave_cooldowns)
-    msg = (
-        "✅ Entry/leave sound cooldown disabled — they'll play every time now."
-        if s == 0
-        else f"✅ Entry/leave sounds can now replay at most once every **{s:.0f}s** per user."
-    )
-    await interaction.response.send_message(msg, ephemeral=True)
 
 
 @bot.tree.command(
@@ -3804,30 +3728,16 @@ async def replacefile(interaction: discord.Interaction, name: str, file: discord
             await file.save(raw_path)
 
             normalized_path = tmp / f"{sound_name}.wav"
-            normalized_ok = await asyncio.to_thread(normalize_with_ffmpeg, raw_path, normalized_path)
+            normalized_ok = normalize_with_ffmpeg(raw_path, normalized_path)
 
             old_filename = sounds[sound_name]
 
             if normalized_ok and normalized_path.exists():
-                final_source = normalized_path
                 new_filename = f"{sound_name}.wav"
+                (SOUNDS_DIR / new_filename).write_bytes(normalized_path.read_bytes())
             else:
-                final_source = raw_path
                 new_filename = f"{sound_name}{ext}"
-
-            duration = await asyncio.to_thread(get_audio_duration_seconds, final_source)
-            cap = max_duration_for_guild(guild.id)
-            if duration is not None and cap > 0 and duration > cap:
-                await interaction.followup.send(
-                    f"That sound is **{duration:.1f}s** long, over this server's "
-                    f"**{cap:.0f}s** limit. Trim it, or ask an admin to raise the limit "
-                    "with `/maxduration`.",
-                    ephemeral=True,
-                )
-                return
-
-            file_hash = await asyncio.to_thread(sha256_of_file, final_source)
-            (SOUNDS_DIR / new_filename).write_bytes(final_source.read_bytes())
+                (SOUNDS_DIR / new_filename).write_bytes(raw_path.read_bytes())
     except Exception as e:
         await interaction.followup.send(f"Failed to save/normalize file: {e}", ephemeral=True)
         return
@@ -3841,9 +3751,6 @@ async def replacefile(interaction: discord.Interaction, name: str, file: discord
 
     sounds[sound_name] = new_filename
     save_sounds(sounds)
-
-    sounds_meta.setdefault(sound_name, {})["sha256"] = file_hash
-    save_sounds_meta(sounds_meta)
 
     record_audit(
         "replace_file",
@@ -4221,29 +4128,6 @@ async def stopone(interaction: discord.Interaction, name: str):
         )
 
 
-@bot.tree.command(name="nowplaying", description="Show sounds currently playing in this server's voice channel.")
-async def nowplaying(interaction: discord.Interaction):
-    guild = interaction.guild
-    if guild is None:
-        await interaction.response.send_message("This command only works in servers.", ephemeral=True)
-        return
-    vc = guild.voice_client
-    if not vc:
-        await interaction.response.send_message("I'm not in a voice channel.", ephemeral=True)
-        return
-    mixer = getattr(vc, "mixer", None)
-    names = mixer.active_names() if isinstance(mixer, AudioMixer) else []
-    if not names:
-        await interaction.response.send_message("Nothing is playing right now.", ephemeral=True)
-        return
-
-    counts: dict[str, int] = {}
-    for n in names:
-        counts[n] = counts.get(n, 0) + 1
-    lines = [f"`{n}`" + (f" ×{c}" if c > 1 else "") for n, c in sorted(counts.items())]
-    await interaction.response.send_message("🔊 Now playing:\n" + "\n".join(lines), ephemeral=True)
-
-
 # =========================
 # Favorites
 # =========================
@@ -4532,141 +4416,6 @@ async def listtrash(interaction: discord.Interaction):
 
 
 # =========================
-# Help
-# =========================
-
-COMMAND_CATEGORIES: dict[str, str] = {
-    "join": "🔊 Voice & Playback",
-    "leave": "🔊 Voice & Playback",
-    "stop": "🔊 Voice & Playback",
-    "stopone": "🔊 Voice & Playback",
-    "nowplaying": "🔊 Voice & Playback",
-    "random": "🔊 Voice & Playback",
-    "soundboard": "🔊 Voice & Playback",
-
-    "addsound": "🗂️ Library Management",
-    "removesound": "🗂️ Library Management",
-    "renamesound": "🗂️ Library Management",
-    "replacefile": "🗂️ Library Management",
-    "listsounds": "🗂️ Library Management",
-    "claim": "🗂️ Library Management",
-    "restore": "🗂️ Library Management",
-    "listtrash": "🗂️ Library Management",
-
-    "setcategory": "📂 Categories",
-    "categories": "📂 Categories",
-    "createcategory": "📂 Categories",
-    "movecategory": "📂 Categories",
-
-    "addalias": "🔗 Aliases",
-    "removealias": "🔗 Aliases",
-    "listaliases": "🔗 Aliases",
-
-    "entrysound": "🚪 Entry & Leave Sounds",
-    "setentrysound": "🚪 Entry & Leave Sounds",
-    "leavesound": "🚪 Entry & Leave Sounds",
-    "setleavesound": "🚪 Entry & Leave Sounds",
-    "entryleavecooldown": "🚪 Entry & Leave Sounds",
-
-    "favorite": "⭐ Favorites",
-    "unfavorite": "⭐ Favorites",
-    "myfavorites": "⭐ Favorites",
-
-    "search": "🔎 Discovery",
-    "preview": "🔎 Discovery",
-
-    "volume": "🎚️ Volume & Cooldowns",
-    "soundvolume": "🎚️ Volume & Cooldowns",
-    "soundcooldown": "🎚️ Volume & Cooldowns",
-    "usercooldown": "🎚️ Volume & Cooldowns",
-    "idletimeout": "🎚️ Volume & Cooldowns",
-    "maxduration": "🎚️ Volume & Cooldowns",
-
-    "topsounds": "📊 Analytics",
-    "mytopsounds": "📊 Analytics",
-    "topsoundsperiod": "📊 Analytics",
-    "topadders": "📊 Analytics",
-    "recentlyadded": "📊 Analytics",
-    "history": "📊 Analytics",
-    "achievements": "📊 Analytics",
-
-    "setsoundboardchannel": "⚙️ Server Setup",
-    "soundboardsettings": "⚙️ Server Setup",
-    "setbackupchannel": "⚙️ Server Setup",
-    "backup": "⚙️ Server Setup",
-
-    "exportsounds": "📦 Sharing",
-    "importsounds": "📦 Sharing",
-
-    "help": "ℹ️ Info",
-    "botinfo": "ℹ️ Info",
-}
-
-HELP_CATEGORY_ORDER = [
-    "🔊 Voice & Playback",
-    "🗂️ Library Management",
-    "📂 Categories",
-    "🔗 Aliases",
-    "🚪 Entry & Leave Sounds",
-    "⭐ Favorites",
-    "🔎 Discovery",
-    "🎚️ Volume & Cooldowns",
-    "📊 Analytics",
-    "⚙️ Server Setup",
-    "📦 Sharing",
-    "ℹ️ Info",
-]
-
-
-@bot.tree.command(name="help", description="Show all commands, grouped by category.")
-async def help_cmd(interaction: discord.Interaction):
-    grouped: dict[str, list[str]] = {}
-    for cmd in bot.tree.get_commands():
-        if not isinstance(cmd, app_commands.Command):
-            continue
-        cat = COMMAND_CATEGORIES.get(cmd.name, "Other")
-        grouped.setdefault(cat, []).append(f"`/{cmd.name}` — {cmd.description}")
-
-    embed = discord.Embed(
-        title="🎛️ Soundboard Commands",
-        description="All available slash commands, grouped by what they do.",
-        color=discord.Color.blurple(),
-    )
-
-    order = [c for c in HELP_CATEGORY_ORDER if c in grouped]
-    order += sorted(c for c in grouped if c not in HELP_CATEGORY_ORDER)
-
-    for cat in order:
-        value = "\n".join(sorted(grouped[cat]))
-        if len(value) > 1024:
-            value = value[:1000] + "\n…"
-        embed.add_field(name=cat, value=value, inline=False)
-
-    await interaction.response.send_message(embed=embed, ephemeral=True)
-
-
-@bot.tree.command(name="botinfo", description="Show overall bot and sound library stats.")
-async def botinfo(interaction: discord.Interaction):
-    uptime_s = max(0.0, time.time() - BOT_START_TIME)
-    days, rem = divmod(int(uptime_s), 86400)
-    hours, rem = divmod(rem, 3600)
-    minutes, _ = divmod(rem, 60)
-    uptime_str = f"{days}d {hours}h {minutes}m" if days else f"{hours}h {minutes}m"
-
-    total_plays = sum(sound_stats.values())
-    known_cats = set(categories_list) | {c for c in sound_categories.values() if isinstance(c, str) and c}
-
-    embed = discord.Embed(title="🎛️ Soundboard Info", color=discord.Color.blurple())
-    embed.add_field(name="Sounds", value=str(len(sounds)), inline=True)
-    embed.add_field(name="Categories", value=str(len(known_cats)), inline=True)
-    embed.add_field(name="Aliases", value=str(len(aliases)), inline=True)
-    embed.add_field(name="Total plays", value=str(total_plays), inline=True)
-    embed.add_field(name="Servers", value=str(len(bot.guilds)), inline=True)
-    embed.add_field(name="Uptime", value=uptime_str, inline=True)
-    await interaction.response.send_message(embed=embed, ephemeral=False)
-
-
-# =========================
 # Idle-disconnect background task
 # =========================
 
@@ -4699,23 +4448,6 @@ async def _before_idle_disconnect():
     await bot.wait_until_ready()
 
 
-# =========================
-# Debounced stats flush
-# =========================
-
-@tasks.loop(seconds=30)
-async def stats_flush_task():
-    try:
-        await asyncio.to_thread(flush_stats_if_dirty)
-    except Exception as e:
-        log.warning("Stats flush failed: %s", e)
-
-
-@stats_flush_task.before_loop
-async def _before_stats_flush():
-    await bot.wait_until_ready()
-
-
 @bot.tree.command(name="idletimeout", description="Auto-disconnect from voice after N minutes idle (0 disables).")
 @app_commands.describe(minutes="Minutes of no playback before auto-disconnect.")
 async def idletimeout(interaction: discord.Interaction, minutes: float):
@@ -4738,42 +4470,13 @@ async def idletimeout(interaction: discord.Interaction, minutes: float):
     await interaction.response.send_message(msg, ephemeral=True)
 
 
-@bot.tree.command(
-    name="maxduration",
-    description="Show or set the max length (seconds) allowed for new sounds. 0 disables the cap."
-)
-@app_commands.describe(seconds="New max length in seconds. Leave empty to view. 0 disables the cap.")
-async def maxduration(interaction: discord.Interaction, seconds: Optional[float] = None):
-    guild = interaction.guild
-    if guild is None:
-        await interaction.response.send_message("This command only works in servers.", ephemeral=True)
-        return
+# =========================
+# Music (/music …) — see music.py
+# =========================
 
-    if seconds is None:
-        cap = max_duration_for_guild(guild.id)
-        msg = (
-            "No length limit on new sounds."
-            if cap <= 0
-            else f"New sounds must be **{cap:.0f}s** or shorter."
-        )
-        await interaction.response.send_message(msg, ephemeral=True)
-        return
+import music  # noqa: E402
 
-    if not interaction.user.guild_permissions.manage_guild:
-        await interaction.response.send_message(
-            "You need **Manage Server** to change this.", ephemeral=True
-        )
-        return
-
-    s = max(0.0, float(seconds))
-    if s == 0:
-        max_durations[str(guild.id)] = 0.0
-        msg = "✅ Sound length limit disabled — sounds of any length are allowed."
-    else:
-        max_durations[str(guild.id)] = s
-        msg = f"✅ New sounds must now be **{s:.0f}s** or shorter."
-    save_max_durations(max_durations)
-    await interaction.response.send_message(msg, ephemeral=True)
+music.setup(bot, get_mixer=get_or_create_mixer, ensure_voice=ensure_voice_channel, mark_activity=mark_voice_activity)
 
 
 # =========================
@@ -4783,9 +4486,4 @@ async def maxduration(interaction: discord.Interaction, seconds: Optional[float]
 if __name__ == "__main__":
     if not TOKEN:
         raise RuntimeError("DISCORD_BOT_TOKEN environment variable not set.")
-    try:
-        bot.run(TOKEN)
-    finally:
-        # Stats are flushed every 30s by stats_flush_task, but persist
-        # anything still pending so a clean shutdown never loses counts.
-        flush_stats_if_dirty()
+    bot.run(TOKEN)

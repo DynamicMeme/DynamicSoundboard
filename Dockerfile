@@ -20,8 +20,8 @@ COPY requirements.txt .
 # Install python deps
 RUN pip install --no-cache-dir -r requirements.txt
 
-# Copy bot code
-COPY Bot.py .
+# Copy bot code (Bot.py, and music.py for /music)
+COPY *.py .
 
 # Create sounds directory inside container (will be bind-mounted in Unraid)
 RUN mkdir -p /app/sounds
