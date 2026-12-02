@@ -917,7 +917,8 @@ def normalize_with_ffmpeg(input_path: Path, output_path: Path) -> bool:
             cmd,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
-            check=False
+            check=False,
+            timeout=180,
         )
         return proc.returncode == 0 and output_path.exists() and output_path.stat().st_size > 0
     except Exception:
@@ -1104,30 +1105,111 @@ class AudioMixer(discord.AudioSource):
 
         return mixed
 
-    def cleanup(self):
+    def clear(self):
+        """Stop and remove every sound (not the music)."""
         with self.lock:
-            for src in self.sources:
-                try:
-                    src.cleanup()
-                except Exception:
-                    pass
+            srcs = list(self.sources)
             self.sources.clear()
+        for src in srcs:
+            try:
+                src.cleanup()
+            except Exception:
+                pass
+
+    def cleanup(self):
+        self.clear()
+
+    def feed(self) -> "MixerFeed":
+        """What to hand to voice_client.play() (see MixerFeed)."""
+        return MixerFeed(self)
+
+
+class MixerFeed(discord.AudioSource):
+    """One play() of the mixer.
+
+    discord.py calls cleanup() on the source when its player stops. When it stopped because the
+    mix ran dry, a sound added since then is meant for the next player, and must not be killed;
+    when it stopped for /stop or a disconnect, the sounds are cleared. A wrapper per play() keeps
+    an old player finishing late from clearing what a new one is playing.
+    """
+
+    def __init__(self, mixer: AudioMixer):
+        super().__init__()
+        self.mixer = mixer
+        self.ran_dry = False
+
+    def is_opus(self) -> bool:
+        return False
+
+    def read(self) -> bytes:
+        data = self.mixer.read()
+        if not data:
+            self.ran_dry = True
+        return data
+
+    def cleanup(self):
+        if not self.ran_dry:
+            self.mixer.clear()
+
+
+VOICE_TIMEOUT = 20.0
+_voice_locks: dict[int, asyncio.Lock] = {}
+
+
+async def _drop_voice_client(voice_client: discord.VoiceClient) -> None:
+    """Throw away a voice connection that's stuck, so a fresh one can be made."""
+    try:
+        await asyncio.wait_for(voice_client.disconnect(force=True), timeout=10)
+    except Exception as e:
+        log.warning("Force-disconnect of a stuck voice connection failed: %s", e)
+    try:
+        voice_client.cleanup()  # makes sure guild.voice_client no longer points at it
+    except Exception:
+        pass
 
 
 async def ensure_voice_channel(
     guild: discord.Guild,
     channel: discord.VoiceChannel,
 ) -> discord.VoiceClient | None:
-    voice_client: discord.VoiceClient | None = guild.voice_client
-    try:
-        if voice_client and voice_client.channel != channel:
-            await voice_client.move_to(channel)
-        elif not voice_client:
-            voice_client = await channel.connect()
-    except Exception as e:
-        log.warning("Failed to connect/move to channel %s: %s", channel, e)
-        return None
-    return voice_client
+    """Return a voice client that is connected to `channel`, or None.
+
+    discord.py can leave a voice client behind that isn't connected any more (e.g. after
+    "Timed out trying to move to channel"): every play then fails with "Not connected to voice"
+    until the bot is restarted. A connection like that is dropped here and made again.
+    """
+    lock = _voice_locks.setdefault(guild.id, asyncio.Lock())
+    async with lock:  # two button presses at once would otherwise both try to connect
+        voice_client: discord.VoiceClient | None = guild.voice_client
+        old_mixer = getattr(voice_client, "mixer", None) if voice_client else None
+        try:
+            if voice_client and not voice_client.is_connected():
+                log.warning("Voice connection in guild %s is not connected; reconnecting.", guild.id)
+                await _drop_voice_client(voice_client)
+                voice_client = None
+
+            if voice_client and voice_client.channel != channel:
+                try:
+                    await voice_client.move_to(channel, timeout=VOICE_TIMEOUT)
+                except Exception as e:
+                    log.warning("Moving to %s failed (%s); reconnecting.", channel, e)
+                if not voice_client.is_connected() or voice_client.channel != channel:
+                    log.warning("Voice connection in guild %s didn't make it to %s; reconnecting.", guild.id, channel)
+                    await _drop_voice_client(voice_client)
+                    voice_client = None
+
+            if voice_client is None:
+                voice_client = await channel.connect(timeout=VOICE_TIMEOUT, reconnect=True)
+                if isinstance(old_mixer, AudioMixer):
+                    # Keep the sounds and the music that were playing on the old connection.
+                    setattr(voice_client, "mixer", old_mixer)
+        except Exception as e:
+            log.warning("Failed to connect/move to channel %s: %s", channel, e)
+            return None
+
+        if not voice_client.is_connected():
+            return None
+        return voice_client
 
 
 def get_or_create_mixer(voice_client: discord.VoiceClient) -> AudioMixer:
@@ -1150,6 +1232,10 @@ class PlayResult:
     NO_VOICE = "no_voice"
     SOUND_COOLDOWN = "sound_cooldown"
     USER_COOLDOWN = "user_cooldown"
+    BUSY = "busy"  # too many sounds playing at once
+
+
+MAX_MIXER_SOURCES = 32
 
 
 async def play_overlapping_sound(
@@ -1195,7 +1281,18 @@ async def play_overlapping_sound(
 
     mixer = get_or_create_mixer(voice_client)
 
-    base_source = discord.FFmpegPCMAudio(str(sound_path))
+    # Each sound is its own ffmpeg process; with no cap, "Play All" (one per sound in the library)
+    # ran the container out of processes/threads, and everything after that failed.
+    with mixer.lock:
+        n_playing = len(mixer.sources)
+    if n_playing >= MAX_MIXER_SOURCES:
+        return PlayResult.BUSY
+
+    try:
+        base_source = discord.FFmpegPCMAudio(str(sound_path))
+    except Exception as e:
+        log.warning("Couldn't start ffmpeg for %s: %s", canonical, e)
+        return PlayResult.BUSY
 
     # Per-sound volume wrapper.
     per_vol = float(sound_volumes.get(canonical, 1.0))
@@ -1212,7 +1309,13 @@ async def play_overlapping_sound(
             if error:
                 log.warning("AudioMixer playback finished with error: %s", error)
 
-        voice_client.play(mixer, after=after_playback)
+        try:
+            voice_client.play(mixer.feed(), after=after_playback)
+        except discord.ClientException as e:
+            if not voice_client.is_playing():  # "Already playing" means a player started meanwhile: fine
+                log.warning("Couldn't start voice playback: %s", e)
+                mixer.stop_by_name(canonical)
+                return PlayResult.NO_VOICE
 
     # Mark activity for cooldowns and idle-disconnect.
     mark_voice_activity(guild.id)
@@ -1424,6 +1527,10 @@ class SoundButton(discord.ui.Button):
             await interaction.response.send_message(
                 f"Sound file for `{self.sound_name}` is missing on disk.", ephemeral=True
             )
+        elif result == PlayResult.BUSY:
+            await interaction.response.send_message(
+                "Too many sounds are playing at once — wait for a few to finish.", ephemeral=True
+            )
         else:
             await interaction.response.send_message(
                 f"Failed to play sound `{self.sound_name}`.", ephemeral=True
@@ -1490,9 +1597,11 @@ class PlayAllButton(discord.ui.Button):
             )
             if result == PlayResult.OK:
                 played += 1
+            elif result in (PlayResult.BUSY, PlayResult.NO_VOICE):
+                break
 
         await interaction.followup.send(
-            f"Playing all {played} sound{'s' if played != 1 else ''} at once!",
+            f"Playing {played} sound{'s' if played != 1 else ''} at once!",
             ephemeral=True,
         )
 
@@ -2475,7 +2584,7 @@ async def leave(interaction: discord.Interaction):
 
     mixer = getattr(voice_client, "mixer", None)
     if isinstance(mixer, AudioMixer):
-        mixer.cleanup()
+        mixer.clear()
 
     await voice_client.disconnect()
     await interaction.response.send_message("Disconnected from voice.", ephemeral=True)
@@ -2495,7 +2604,7 @@ async def stop(interaction: discord.Interaction):
 
     mixer = getattr(voice_client, "mixer", None)
     if isinstance(mixer, AudioMixer):
-        mixer.cleanup()
+        mixer.clear()
 
     # With music on, the sounds are already gone from the mix; stopping playback would cut the music too.
     music_on = isinstance(mixer, AudioMixer) and mixer.music is not None and mixer.music.active()
@@ -2566,7 +2675,8 @@ async def addsound(
             await file.save(raw_path)
 
             normalized_path = tmp / normalized_filename
-            normalized_ok = normalize_with_ffmpeg(raw_path, normalized_path)
+            # In a thread: run on the event loop it froze the bot (and its Discord heartbeat) while ffmpeg worked.
+            normalized_ok = await asyncio.to_thread(normalize_with_ffmpeg, raw_path, normalized_path)
 
             if normalized_ok and normalized_path.exists():
                 tmp_final.write_bytes(normalized_path.read_bytes())
@@ -3728,7 +3838,8 @@ async def replacefile(interaction: discord.Interaction, name: str, file: discord
             await file.save(raw_path)
 
             normalized_path = tmp / f"{sound_name}.wav"
-            normalized_ok = normalize_with_ffmpeg(raw_path, normalized_path)
+            # In a thread: run on the event loop it froze the bot (and its Discord heartbeat) while ffmpeg worked.
+            normalized_ok = await asyncio.to_thread(normalize_with_ffmpeg, raw_path, normalized_path)
 
             old_filename = sounds[sound_name]
 
@@ -4432,7 +4543,10 @@ async def idle_disconnect_task():
             idle = voice_idle_seconds(guild.id)
             if idle >= timeout_min * 60.0:
                 try:
-                    await vc.disconnect()
+                    mixer = getattr(vc, "mixer", None)
+                    if isinstance(mixer, AudioMixer):
+                        mixer.clear()
+                    await vc.disconnect(force=True)
                     log.info(
                         "Auto-disconnected from voice in guild %s after %.1f min idle",
                         guild.id, idle / 60.0,

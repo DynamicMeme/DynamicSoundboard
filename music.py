@@ -358,7 +358,9 @@ class Stream:
         self.start = start
         self.guild_id = guild_id
         self.frames = 0
-        before = "-nostdin -reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5"
+        # -rw_timeout: give up on a connection that stalls (15 s) instead of waiting forever. The mixer reads the
+        # music on the same thread as the sounds, so a stalled stream would otherwise silence the whole bot.
+        before = "-nostdin -rw_timeout 15000000 -reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5"
         if start > 0:
             before += f" -ss {start:.2f}"
         if track.headers:
@@ -438,7 +440,7 @@ class GuildMusic:
         mixer.music = self
         if self.active() and not vc.is_playing():
             try:
-                vc.play(mixer, after=lambda e: e and log.warning("Mixer stopped with an error: %s", e))
+                vc.play(mixer.feed(), after=lambda e: e and log.warning("Mixer stopped with an error: %s", e))
             except discord.ClientException:
                 pass  # it started meanwhile
         return True
