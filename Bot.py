@@ -14,6 +14,7 @@ import re
 import shutil
 import zipfile
 import tempfile
+import wave
 import subprocess
 import time
 from pathlib import Path
@@ -1238,6 +1239,57 @@ class PlayResult:
 MAX_MIXER_SOURCES = 32
 
 
+async def play_file_in_mixer(
+    guild: discord.Guild,
+    channel: discord.VoiceChannel,
+    path: Path,
+    name: str,
+    volume: float = 1.0,
+) -> str:
+    """Join `channel` if needed and mix the audio file at `path` into what's playing, tagged `name`."""
+    voice_client = await ensure_voice_channel(guild, channel)
+    if not voice_client:
+        return PlayResult.NO_VOICE
+
+    mixer = get_or_create_mixer(voice_client)
+
+    # Each sound is its own ffmpeg process; with no cap, a burst of sounds can run the container
+    # out of processes/threads, and everything after that fails.
+    with mixer.lock:
+        n_playing = len(mixer.sources)
+    if n_playing >= MAX_MIXER_SOURCES:
+        return PlayResult.BUSY
+
+    try:
+        base_source = discord.FFmpegPCMAudio(str(path))
+    except Exception as e:
+        log.warning("Couldn't start ffmpeg for %s: %s", name, e)
+        return PlayResult.BUSY
+
+    if volume != 1.0:
+        wrapped: discord.AudioSource = PCMVolumeSource(base_source, volume)
+    else:
+        wrapped = base_source
+
+    # Tag with the name so /stopone can target it.
+    mixer.add_named_source(wrapped, name)
+
+    if not voice_client.is_playing():
+        def after_playback(error: Exception | None):
+            if error:
+                log.warning("AudioMixer playback finished with error: %s", error)
+
+        try:
+            voice_client.play(mixer.feed(), after=after_playback)
+        except discord.ClientException as e:
+            if not voice_client.is_playing():  # "Already playing" means a player started meanwhile: fine
+                log.warning("Couldn't start voice playback: %s", e)
+                mixer.stop_by_name(name)
+                return PlayResult.NO_VOICE
+
+    return PlayResult.OK
+
+
 async def play_overlapping_sound(
     guild: discord.Guild,
     channel: discord.VoiceChannel,
@@ -1275,47 +1327,11 @@ async def play_overlapping_sound(
     if not sound_path.exists():
         return PlayResult.MISSING
 
-    voice_client = await ensure_voice_channel(guild, channel)
-    if not voice_client:
-        return PlayResult.NO_VOICE
-
-    mixer = get_or_create_mixer(voice_client)
-
-    # Each sound is its own ffmpeg process; with no cap, "Play All" (one per sound in the library)
-    # ran the container out of processes/threads, and everything after that failed.
-    with mixer.lock:
-        n_playing = len(mixer.sources)
-    if n_playing >= MAX_MIXER_SOURCES:
-        return PlayResult.BUSY
-
-    try:
-        base_source = discord.FFmpegPCMAudio(str(sound_path))
-    except Exception as e:
-        log.warning("Couldn't start ffmpeg for %s: %s", canonical, e)
-        return PlayResult.BUSY
-
-    # Per-sound volume wrapper.
-    per_vol = float(sound_volumes.get(canonical, 1.0))
-    if per_vol != 1.0:
-        wrapped: discord.AudioSource = PCMVolumeSource(base_source, per_vol)
-    else:
-        wrapped = base_source
-
-    # Tag with the sound name so /stopone can target it.
-    mixer.add_named_source(wrapped, canonical)
-
-    if not voice_client.is_playing():
-        def after_playback(error: Exception | None):
-            if error:
-                log.warning("AudioMixer playback finished with error: %s", error)
-
-        try:
-            voice_client.play(mixer.feed(), after=after_playback)
-        except discord.ClientException as e:
-            if not voice_client.is_playing():  # "Already playing" means a player started meanwhile: fine
-                log.warning("Couldn't start voice playback: %s", e)
-                mixer.stop_by_name(canonical)
-                return PlayResult.NO_VOICE
+    result = await play_file_in_mixer(
+        guild, channel, sound_path, canonical, float(sound_volumes.get(canonical, 1.0))
+    )
+    if result != PlayResult.OK:
+        return result
 
     # Mark activity for cooldowns and idle-disconnect.
     mark_voice_activity(guild.id)
@@ -1346,6 +1362,169 @@ async def play_overlapping_sound(
         log.debug("Achievement check error: %s", e)
 
     return PlayResult.OK
+
+
+# =========================
+# "Play All" mix
+# =========================
+# Every sound at once used to mean one ffmpeg per sound (~200), far past what the container can run.
+# Instead, all sounds are mixed once into a single WAV, cached until the library or a sound's volume
+# changes, and that one file is played like any other sound.
+
+CACHE_DIR = Path("cache")
+PLAY_ALL_WAV = CACHE_DIR / "play_all.wav"
+PLAY_ALL_KEY = CACHE_DIR / "play_all.key"
+PLAY_ALL_NAME = "play all"  # its tag in the mixer (/stop stops it)
+_play_all_lock = asyncio.Lock()
+
+_FRAME = 3840  # 20 ms of 48 kHz stereo s16le
+
+
+def _play_all_key() -> str:
+    parts = []
+    for name in sorted(sounds):
+        p = SOUNDS_DIR / sounds[name]
+        try:
+            st = p.stat()
+        except OSError:
+            continue
+        parts.append(f"{name}|{sounds[name]}|{st.st_size}|{int(st.st_mtime)}|{sound_volumes.get(name, 1.0)}")
+    return "\n".join(parts)
+
+
+def _decode_pcm(path: Path) -> bytes:
+    proc = subprocess.run(
+        ["ffmpeg", "-nostdin", "-v", "error", "-threads", "1", "-i", str(path),
+         "-f", "s16le", "-ar", "48000", "-ac", "2", "-"],
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=60, check=False,
+    )
+    data = proc.stdout if proc.returncode == 0 else b""
+    return data[: len(data) - len(data) % 4]
+
+
+def _build_play_all_mix(key: str) -> int:
+    """Decode every sound (one ffmpeg at a time) and mix them into PLAY_ALL_WAV. Returns # mixed.
+
+    Like the live mixer, each 20 ms is scaled by 1/sqrt(sounds playing then), so the start (everything
+    at once) isn't deafening and the long sounds at the end aren't near-silent. The sum is kept in
+    32-bit samples, pre-shifted down 8 bits so ~200 full-scale sounds can't overflow it.
+    """
+    acc = bytearray()
+    active: list[int] = []
+    n = 0
+    for name in sorted(sounds):
+        path = SOUNDS_DIR / sounds[name]
+        if not path.exists():
+            continue
+        try:
+            pcm = _decode_pcm(path)
+        except Exception as e:
+            log.warning("Play-all mix: couldn't decode %s: %s", name, e)
+            continue
+        if not pcm:
+            continue
+        vol = float(sound_volumes.get(name, 1.0))
+        if vol != 1.0:
+            pcm = audioop.mul(pcm, 2, vol)
+        wide = audioop.mul(audioop.lin2lin(pcm, 2, 4), 4, 1 / 256)
+        if len(wide) > len(acc):
+            acc.extend(b"\x00" * (len(wide) - len(acc)))
+        acc[: len(wide)] = audioop.add(bytes(acc[: len(wide)]), wide, 4)
+        frames = -(-len(pcm) // _FRAME)
+        if frames > len(active):
+            active.extend([0] * (frames - len(active)))
+        for i in range(frames):
+            active[i] += 1
+        n += 1
+
+    out = bytearray()
+    wide_frame = _FRAME * 2
+    for i, count in enumerate(active):
+        chunk = bytes(acc[i * wide_frame:(i + 1) * wide_frame])
+        if not chunk:
+            break
+        # Undo the 1/256 and apply 1/sqrt(count); mul saturates at 32 bits, and taking the top
+        # 16 bits then gives a correctly clipped 16-bit sample.
+        chunk = audioop.mul(chunk, 4, 256 / math.sqrt(max(count, 1)))
+        out += audioop.lin2lin(chunk, 4, 2)
+
+    CACHE_DIR.mkdir(exist_ok=True)
+    tmp = PLAY_ALL_WAV.with_suffix(".tmp")
+    with wave.open(str(tmp), "wb") as w:
+        w.setnchannels(2)
+        w.setsampwidth(2)
+        w.setframerate(48000)
+        w.writeframes(bytes(out))
+    os.replace(tmp, PLAY_ALL_WAV)
+    _atomic_write_text(PLAY_ALL_KEY, key)
+    return n
+
+
+def _play_all_mix_is_current(key: str) -> bool:
+    try:
+        return PLAY_ALL_WAV.exists() and PLAY_ALL_KEY.read_text(encoding="utf-8") == key
+    except OSError:
+        return False
+
+
+async def get_play_all_mix() -> Path | None:
+    """The mix of every sound, (re)built first if the library changed. None if there's nothing to mix."""
+    async with _play_all_lock:
+        key = _play_all_key()
+        if not key:
+            return None
+        if not _play_all_mix_is_current(key):
+            started = time.monotonic()
+            n = await asyncio.to_thread(_build_play_all_mix, key)
+            log.info("Built the play-all mix of %d sounds in %.1fs.", n, time.monotonic() - started)
+        return PLAY_ALL_WAV if PLAY_ALL_WAV.exists() else None
+
+
+_play_all_warmup: asyncio.Task | None = None
+
+
+async def _warm_play_all_mix() -> None:
+    try:
+        await get_play_all_mix()
+    except Exception as e:
+        log.warning("Couldn't build the play-all mix in advance: %s", e)
+
+
+def warm_play_all_mix_soon() -> None:
+    """(Re)build the play-all mix in the background, so the button doesn't have to wait for it."""
+    global _play_all_warmup
+    if _play_all_warmup is None or _play_all_warmup.done():
+        _play_all_warmup = asyncio.create_task(_warm_play_all_mix())
+
+
+def record_play_all(user_id: str | None, guild_id: str) -> None:
+    """Count a Play All as one play of every sound (as before), saving each file once, not ~200 times."""
+    names = sorted(sounds)
+    for name in names:
+        sound_stats[name] = int(sound_stats.get(name, 0)) + 1
+        if user_id:
+            bucket = user_sound_stats.setdefault(user_id, {})
+            bucket[name] = int(bucket.get(name, 0)) + 1
+    save_sound_stats(sound_stats)
+    if user_id:
+        save_user_stats(user_sound_stats)
+
+    ts = datetime.now(timezone.utc).isoformat()
+    lines = "".join(
+        json.dumps({"ts": ts, "sound": n, "user_id": user_id, "guild_id": guild_id, "source": "play_all"},
+                   ensure_ascii=False) + "\n"
+        for n in names
+    )
+    try:
+        with _history_lock:
+            with PLAY_HISTORY_FILE.open("a", encoding="utf-8") as f:
+                f.write(lines)
+    except Exception as e:
+        log.warning("Could not append to %s: %s", PLAY_HISTORY_FILE, e)
+
+    check_play_achievements(user_id)
+    for name in names:
+        check_viral_achievement_for_sound(name)
 
 
 # =========================
@@ -1589,21 +1768,32 @@ class PlayAllButton(discord.ui.Button):
             return
 
         await interaction.response.defer(ephemeral=True)
-        played = 0
-        for name in sorted(sounds.keys()):
-            result = await play_overlapping_sound(
-                guild, voice_channel, name, user=user,
-                source="play_all", bypass_cooldowns=True,
-            )
-            if result == PlayResult.OK:
-                played += 1
-            elif result in (PlayResult.BUSY, PlayResult.NO_VOICE):
-                break
+        try:
+            mix = await get_play_all_mix()  # quick once built; the first time after a change takes a little while
+        except Exception as e:
+            log.exception("Building the play-all mix failed: %s", e)
+            mix = None
+        if mix is None:
+            await interaction.followup.send("Couldn't put the sounds together, sorry.", ephemeral=True)
+            return
 
-        await interaction.followup.send(
-            f"Playing {played} sound{'s' if played != 1 else ''} at once!",
-            ephemeral=True,
-        )
+        result = await play_file_in_mixer(guild, voice_channel, mix, PLAY_ALL_NAME)
+        if result == PlayResult.BUSY:
+            await interaction.followup.send(
+                "Too many sounds are playing at once — wait for a few to finish.", ephemeral=True)
+            return
+        if result != PlayResult.OK:
+            await interaction.followup.send("Couldn't join your voice channel.", ephemeral=True)
+            return
+
+        mark_voice_activity(guild.id)
+        try:
+            record_play_all(str(user.id), str(guild.id))
+        except Exception as e:
+            log.warning("Stats after Play All: %s", e)
+
+        n = len(sounds)
+        await interaction.followup.send(f"Playing all {n} sound{'s' if n != 1 else ''} at once!", ephemeral=True)
 
 
 class SoundboardView(discord.ui.View):
@@ -2152,6 +2342,7 @@ async def on_voice_state_update(
 
 BACKUP_EXCLUDE_NAMES = {
     "sounds",  # do not back up audio files (too large for Discord)
+    "cache",  # the play-all mix, rebuilt when needed
 
     ".env",
     ".git",
@@ -2483,6 +2674,7 @@ async def refresh_everything_after_library_change():
     save_sound_volumes(sound_volumes)
 
     await refresh_all_persistent_soundboards()
+    warm_play_all_mix_soon()
 
 
 def sweep_pending_addsound_tempfiles() -> int:
@@ -2532,6 +2724,9 @@ async def on_ready():
         await refresh_all_persistent_soundboards()
     except Exception as e:
         log.exception("Global persistent refresh error: %s", e)
+
+    # Get the play-all mix ready in the background, so the button doesn't have to wait for it.
+    warm_play_all_mix_soon()
 
     if not backup_task_started:
         daily_backup_task.start()

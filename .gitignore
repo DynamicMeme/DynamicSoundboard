@@ -35,6 +35,9 @@ soundboard_options.json
 backup_channels.json
 volumes.json
 
+# Rebuildable cache (the play-all mix)
+cache/
+
 # Append-only logs
 audit.jsonl
 play_history.jsonl
